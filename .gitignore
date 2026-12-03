@@ -6,6 +6,10 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
 
 # runtime outputs
 artifacts/
@@ -17,9 +21,13 @@ backbone/
 
 # upstream reference clone (has its own git history)
 pguard-src/
+FireRedChat/
 
 # per-run raw logs are not tracked
 /tests/versions/results/*.log
+
+# evaluation datasets (downloaded separately)
+example/evaluation/data/
 
 # tiny random checkpoints for boot-level backbone verification
 tiny-models/
