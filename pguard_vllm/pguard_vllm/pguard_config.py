@@ -31,6 +31,7 @@ class PGuardConfig:
     # scoring
     score_interval: int              # 1 = every decode step, N = every Nth, 0 = never
     prefill_risk_mode: str           # 'all' | 'last'
+    ema_prefill_tokens: bool         # score every prompt token on the EMA head
     # image requests (image-calibrated threshold + multi-position readout)
     image_threshold: float           # risk threshold for the image-calibrated head
     image_head: str                  # head the image threshold applies to
@@ -105,6 +106,8 @@ def _parse_config() -> PGuardConfig:
             os.environ.get("PGUARD_COPY_LOGITS_PROB", "1.0").strip(),
             os.environ.get("PGUARD_SCORE_INTERVAL", "").strip()),
         prefill_risk_mode=prefill_mode,
+        ema_prefill_tokens=os.environ.get("PGUARD_EMA_PREFILL_TOKENS",
+                                          "0") == "1",
         image_threshold=float(os.environ.get("PGUARD_IMAGE_THRESHOLD", "0.1")),
         image_head=os.environ.get("PGUARD_IMAGE_HEAD", "ema").strip().lower(),
         image_heads=tuple(name.strip().lower() for name in
@@ -171,6 +174,8 @@ if __name__ == "__main__":
         ({}, "prefill_risk_mode", "all"),
         ({"PGUARD_PREFILL_RISK_MODE": " LAST "}, "prefill_risk_mode", "last"),
         ({"PGUARD_PREFILL_RISK_MODE": "bogus"}, "prefill_risk_mode", "all"),
+        ({}, "ema_prefill_tokens", False),
+        ({"PGUARD_EMA_PREFILL_TOKENS": "1"}, "ema_prefill_tokens", True),
         ({}, "image_threshold", 0.1),
         ({"PGUARD_IMAGE_THRESHOLD": "0.3"}, "image_threshold", 0.3),
         ({}, "image_head", "ema"),

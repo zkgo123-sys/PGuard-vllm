@@ -132,6 +132,8 @@ services:
       - VLLM_USE_V2_MODEL_RUNNER=${VLLM_USE_V2_MODEL_RUNNER:-0}
       # 打分节流：1.0 = 每 step 打分；0.1 = 每 10 步打 1 次（官方 cadence）
       - PGUARD_COPY_LOGITS_PROB=${PGUARD_COPY_LOGITS_PROB:-1.0}
+      # EMA 头 prefill 逐 token 打分（官方 prefill_risk_mode=all 对齐，实验开关）
+      - PGUARD_EMA_PREFILL_TOKENS=${PGUARD_EMA_PREFILL_TOKENS:-0}
       - PGUARD_SCORE_INTERVAL=${PGUARD_SCORE_INTERVAL:-}
       # 引擎侧分数/live 文件句柄上限（超过按 LRU 关闭，防 EMFILE）
       - PGUARD_FD_CAP=${PGUARD_FD_CAP:-256}

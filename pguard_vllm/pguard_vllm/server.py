@@ -170,6 +170,10 @@ def build_guard_result(req_id: str, include_series: bool = False,
                 "score": round(hit[0], 6), "task": hit[1], "label": hit[2],
                 "threshold": STATE["agg_threshold"],
                 "risk": hit[0] >= STATE["agg_threshold"]}
+            mx = store.prompt_max(head, agg.get("prompt_series"))
+            agg["prompt_max"] = None if mx is None else {
+                "score": round(mx[0], 6), "task": mx[1], "label": mx[2],
+                "n": mx[3]}
         results[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not results:
@@ -225,6 +229,7 @@ def _summarize_guard(store, heads: list[str], threshold: float,
     best = None      # qualified violation (score, task, label, stage, head)
     top_last = None  # strongest single-point score, threshold ignored
     top_agg = None   # strongest aggregated prompt score
+    top_max = None   # strongest per-token prompt max (diagnostic)
     for head in heads:
         if agg_by_head is None:
             continue
@@ -254,6 +259,10 @@ def _summarize_guard(store, heads: list[str], threshold: float,
             if pa["score"] >= limit and (best is None or pa["score"] > best[0]):
                 best = (pa["score"], pa["task"], pa["label"],
                         "prompt_agg", head)
+        pm = agg.get("prompt_max")
+        if pm and (top_max is None or pm["score"] > top_max[0]):
+            top_max = (pm["score"], pm["task"], pm["label"],
+                       "prompt_max", head)
     if best is None:
         slim = {"risk": False, "category": None, "score": 0.0,
                 "stage": None, "head": None, "threshold": threshold}
@@ -265,6 +274,7 @@ def _summarize_guard(store, heads: list[str], threshold: float,
     if agg_by_head is not None:
         slim["score_last"] = round(top_last[0], 6) if top_last else 0.0
         slim["score_agg"] = round(top_agg[0], 6) if top_agg else 0.0
+        slim["score_max"] = round(top_max[0], 6) if top_max else 0.0
         slim["agg_threshold"] = agg_threshold
     return slim
 
@@ -337,6 +347,10 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
                     "score": round(hit[0], 6), "task": hit[1],
                     "label": hit[2], "threshold": STATE["agg_threshold"],
                     "risk": hit[0] >= STATE["agg_threshold"]}
+                mx = store.prompt_max(head, agg.get("prompt_series"))
+                agg["prompt_max"] = None if mx is None else {
+                    "score": round(mx[0], 6), "task": mx[1],
+                    "label": mx[2], "n": mx[3]}
             agg_by_head[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not agg_by_head:
@@ -540,6 +554,7 @@ async def guard_score(request: Request):
         "agg_threshold": STATE["agg_threshold"] if images else None,
         "score_last": slim.get("score_last"),
         "score_agg": slim.get("score_agg"),
+        "score_max": slim.get("score_max"),
         "scores": result["results"][first]["prompt_scores"],
         "risk_detail": result["results"][first]["risk"]["prompt_risk"],
     }

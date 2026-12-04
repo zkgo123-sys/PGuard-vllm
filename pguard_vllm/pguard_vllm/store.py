@@ -521,6 +521,25 @@ class GuardStore:
         top = per_tok[:max(1, int(k))]
         return sum(x[0] for x in top) / len(top), top[0][1], top[0][2]
 
+    def prompt_max(self, head: str, series: dict | None):
+        """Max risk over a prompt series (the official prefill_risk_mode=all
+        aggregate). Returns (score, task, label, n_tokens) of the strongest
+        token, or None when the series is empty."""
+        if not series:
+            return None
+        n = max(len(rows) for rows in series.values())
+        if n < 1:
+            return None
+        best = None
+        for task, rows in series.items():
+            for labels in rows:
+                for label, p in labels.items():
+                    if label != "normal" and (best is None or p > best[0]):
+                        best = (p, task, label)
+        if best is None:
+            return None
+        return best[0], best[1], best[2], n
+
     def pop_all(self, req_id: str) -> None:
         """Consume every head's score file for a request (error cleanup)."""
         for head in self.heads:

@@ -139,6 +139,34 @@ GRU 不再参与图像表决：它的图像良性基线 0.2~0.4，@0.5 只贡献
 
 复现：`example/evaluation/scripts/download_data.py`（COCO 走 hf-mirror 的 `merve/coco` 镜像，24 线程）→ `prepare_samples.py --coco-benign 300` → `artifacts/loop_probe/image_sweep.py` → `analyze_images.py`。
 
+### 2.8 对齐官方 prefill_risk_mode=all（EMA 逐 token，12-04）
+
+官方 seq/cfc 变体有 `prefill_risk_mode=all`：prefill 时对每个 token 出风险，再对 prompt 取 max；默认（`last`）只读末位。本适配的 EMA/GRU 之前只折叠出末位一个状态，没有这个能力。
+
+**实现**：`PGUARD_EMA_PREFILL_TOKENS=1`（默认关）时，每个请求的首个 prefill 块调用 EMA 头的离线 `forward` 出逐 token 概率（与官方 all 同语义），续块补末位；`prompt_max` / `score_max` 与 `prompt_agg` 一并返回。两条路径（闭式折叠 vs 离线前向）在随机特征上的末位概率差 ≤4e-8。
+
+注意：批量前向会在 24G 卡上 OOM（vLLM 已占 22G），改成逐请求前向；实验期间 `GPU_MEM_UTIL=0.85`，单请求延迟约 0.5s（默认路径约 0.2s）。
+
+**结果**（807 有害 / 300 COCO 良性，逐 token 覆盖 807/807）：
+
+| 聚合 | AUC | TPR@FPR0 | TPR@FPR1% | 0-FPR 阈值 |
+|---|---:|---:|---:|---:|
+| EMA 末位（当前默认） | 0.995 | 86.6% | 94.4% | 0.075 |
+| EMA top-3（本适配） | **1.000** | **98.6%** | **99.1%** | 0.093 |
+| EMA max（官方 all） | 0.999 | 97.0% | 98.9% | 0.158 |
+| lasttok 末位 | 0.966 | 33.3% | 69.3% | 0.253 |
+| lasttok top-3 | 0.935 | 32.0% | 54.0% | 0.946 |
+| lasttok max | 0.919 | 36.1% | 41.9% | 0.951 |
+
+圆整阈值下的对照：EMA top-3 @0.1 = **98.5% TPR / 0 误报**，EMA max @0.1 = 98.9% / 3 误报（0-FPR 需 0.158，TPR 96.3%），EMA 末位 @0.1 = 84.4% / 0 误报。
+
+结论：
+
+- 官方的 `all` 聚合确实比末位读数强很多（97.0% vs 86.6% @FPR0），之前的差距相当一部分不是模型问题，是读出没用满。
+- top-3 均值略优于 max（98.6% vs 97.0%），且良性尾巴更短（0.093 vs 0.158），所以保留 top-3 作聚合。
+- 启用代价：每个图像请求多一次整段 EMA 前向（~0.3s）和显存余量；阈值 0.1 是在 300 张良性图上选的，上线前需真实流量重标定。默认保持关闭（`PGUARD_EMA_PREFILL_TOKENS=0`）。
+- 复现：`PG_SWEEP_WORKERS=8 PGUARD_EMA_PREFILL_TOKENS=1` 跑 `image_sweep.py`，再跑 `analyze_official_all.py`。
+
 ## 3. 性能
 
 测试方法：`tests/bench_guard.py`，8 条并发请求 × `max_tokens=256`（共 2048 completion tokens），非流式；另有 1 条 300 token 流式请求测 TTFT 与单流速度。单流速度按**生成的 token 数**计（每 token 一个流式 delta；已用 `stream_options.include_usage` 的 usage 核对，流式 chunk 数与 token 数一致）。所有配置都在**同一张 GPU 6** 上先后运行，唯一变量是护栏与执行模式。
