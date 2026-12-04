@@ -147,6 +147,8 @@ services:
       - PGUARD_IMAGE_HEADS=${PGUARD_IMAGE_HEADS:-ema,lasttok}
       - PGUARD_PROMPT_AGG_K=${PGUARD_PROMPT_AGG_K:-3}
       - PGUARD_PROMPT_AGG_THRESHOLD=${PGUARD_PROMPT_AGG_THRESHOLD:-0.95}
+      # 图像头独立聚合阈值（需 EMA 逐 token；0=关）
+      - PGUARD_IMAGE_AGG_THRESHOLD=${PGUARD_IMAGE_AGG_THRESHOLD:-0.08}
     volumes:
       - ${HOST_BACKBONE_DIR:-./backbone/Qwen3.5-9B}:/models/backbone:ro
       - ./pg_weight:/pguard_heads:ro

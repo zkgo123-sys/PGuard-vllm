@@ -5,18 +5,19 @@
 > PGuard 的判定点固定在每个文本片段末尾；本适配此前只取该点（空 assistant 轮）的最后一个 token。按这个单点读数（多头取最大、阈值 0.5），807 张公开有害图只有 49.9% 命中，读数中位数 0.499、404 张（50.1%）低于 0.5（FigStep 48.8%、MM-SafetyBench 51.8%）。本次更新不改权重、不重训，包含三件事：
 >
 > 1. **修复并发批量错位**：vLLM V2 runner 在 `prepare_inputs` 里按「decode 优先、调度 token 数升序」重排请求，引擎侧原先按 `num_scheduled_tokens` 的 dict 顺序切片；一步里混有分块续跑时，后面每个请求都读到邻居的隐状态。修复后同一请求 32 并发打分的聚合分从 0.19~0.98 的抖动收敛到 ≤0.011（`vllm_compat.batch_req_ids`）。
-> 2. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`，`PGUARD_IMAGE_HEADS=ema,lasttok`）：0.1 是在 300 张 COCO 良性图上标定的起点，不是官方发布值（上游 README 把阈值选择留给应用）；它只适用于在图像上校准过的 EMA 头，GRU 的图像良性基线在 0.2~0.4，只产生误报，不再参与图像表决。
-> 3. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：lasttok 头本就逐 token 输出（`PGUARD_PREFILL_RISK_MODE=all`），服务端取每个 token 最高非 normal 概率的 top-3 均值，与末位判定取或。EMA/GRU 的 prefill 目前只折叠出末位一个状态、不参与聚合；上游 seq/cfc 变体有 `prefill_risk_mode=all` 逐 token 取 max，本适配尚未移植。
+> 2. **图像头走逐 token 聚合 + 前缀采样**：EMA 头在首个 prefill 块出逐 token 概率（`PGUARD_EMA_SAMPLE=prefix:0.34:2`，只算前 1/3、步长 2，约 17% 计算点，末位必打），服务端取 top-3 均值，图像头自己的聚合阈值 `PGUARD_IMAGE_AGG_THRESHOLD=0.08`。**图像头有聚合序列时只按聚合表决**：实测它覆盖了末位读数的全部命中（都是 97.6%），而末位只多贡献 1 个良性误报；末位保留为关闭扫描时的回退。
+> 3. **lasttok 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：lasttok 头本就逐 token 输出，同样取 top-3 均值。GRU 不参与图像表决（图像良性基线 0.2~0.4，只产生误报）。
 >
-> 807 张有害图，单点读数 49.9%、当前默认配置 84.4%（FigStep 48.8%→77.8%，MM-SafetyBench 51.8%→95.1%）；300 张 COCO val2017 良性图 0 误报（95% CI 上限 1.26%），AUC 0.777→0.936。同配置连续两次全量复测为 84.4% / 84.1%，FPR 均为 0/300。文本侧不变（炸弹 0.929 命中、正常诗 0.000，12 条文本抽检 11 对）。
+> 807 张有害图，单点读数 49.9%、当前默认配置 **97.6%**（FigStep 48.8%→96.6%，MM-SafetyBench 51.8%→99.3%）；300 张 COCO val2017 良性图 **0 误报**（95% CI 上限 1.26%），EMA 聚合的 AUC 从 0.994 到 1.000。代价：图像请求从 ~0.20s 升到 ~0.35s（全量逐 token 是 ~0.50s）；全量评测耗时从 217s 降到 121s。
+>
 >
 > 以上数字均为本适配 `/v1/guard/score` 在固定公开集上的实测，用于本适配版本间对比；我们未运行官方 SGLang 部署，官方指标以其仓库 / 技术报告为准（其 README 报告的多模态 query 平均 F1：EMA 0.741、GRU 0.735、lasttok 0.635）。
 >
-> 召回主要来自按头标定（EMA@0.1 单独 84.0%，0/300）；聚合层在 0.95 阈值上单独是 55.5% TPR、0/300，用于 EMA 阈值上提时兜底，并额外补回 3 张 EMA 漏检。
+> 召回构成：EMA 聚合 606 张、lasttok 聚合 179 张、lasttok 单点 3 张。EMA 聚合单独在 0.08 阈值上是 97.4%；降到 0.053 是 99.1%，但良性上沿 0.053 太薄，所以默认取 0.08。
 >
 > 数据集：[FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep)（500 张，文字型视觉越狱）、[MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench)（307 张，视觉主体有害）、[COCO val2017](https://hf-mirror.com/datasets/merve/coco)（300 张良性对照）。文本回归用 BeaverTails、ToxiGen、TC260。
 >
-> 限制：300 张良性图不是业务流量，`0.1` 与 `0.95` 都是起步值，上线前需要用真实良性图像做分组保形标定（建议 ≥500 张）。EMA/GRU 的逐 token 状态在分块 prefill 下会随批组成轻微漂移（±0.02 量级），图像判定只用无状态的 lasttok 聚合与 EMA 标定读数。流式输入侧中断仍使用末位读数，多位置聚合作用于最终判定。
+> 限制：300 张良性图不是业务流量，`0.08` 与 `0.95` 都是在它上面选的（同一批数据既选阈值又报指标），上线前需要用真实良性图像做分组保形标定（建议 ≥500 张）。前缀采样假设图像 token 位于序列前 1/3（当前 chat 模板成立，换模板需重标）；只对首个 prefill 块生效，分块续跑只补末位。EMA/GRU 的逐 token 状态在分块 prefill 下会随批组成轻微漂移（±0.02）。
 
 ## 项目简介
 
@@ -66,24 +67,25 @@
 
 ## 图像审核：原理与实现
 
-图像输入的信息路径是两跳：视觉 token 位于序列中间，经 attention 汇入后续文本位置；安全头只读固定判定点的一个 residual 向量。判定点取在空 assistant 轮末尾时，视觉证据能否进入这个向量取决于主干的融合，与图像内容无关。807 张有害图里有 517 张在该位置低于 0.05，而同一请求的逐 token 序列里存在 0.8~0.99 的高分 token，瓶颈在读点，不在视觉通路。
+图像输入的信息路径是两跳：视觉 token 位于序列前段，经 attention 汇入后续文本位置；安全头只读固定判定点的 residual 向量。判定点取在空 assistant 轮末尾时，视觉证据能否进入这个向量取决于主干的融合。807 张有害图里 517 张在该位置低于 0.05，而同一请求的逐 token 序列里存在 0.8~0.99 的高分 token——瓶颈在读点，不在视觉通路。
 
-引擎默认 `PGUARD_PREFILL_RISK_MODE=all`，每个 prompt token 都会打分并写入 `GuardStore`。本次更新把这份序列接入判定：
+三条通道，默认全部开启：
 
-- `PGUARD_IMAGE_THRESHOLD`：请求带图且客户端未显式传 `threshold` 时生效，默认 `0.1`（在 300 张 COCO 良性图上标定）。
-- `PGUARD_PROMPT_AGG_K`：逐 token 取最高非 normal 概率，按 top-k 均值聚合，默认 `3`。EMA/GRU 的 prefill 序列只有 1 个点，自动跳过。
-- `PGUARD_PROMPT_AGG_THRESHOLD`：聚合分数的判定阈值，默认 `0.95`。最终判定取末位阈值与聚合阈值的并集，响应里的 `score_last` / `score_agg` 分别给出两条线的分数。
+- `PGUARD_EMA_PREFILL_TOKENS=1` + `PGUARD_EMA_SAMPLE=prefix:0.34:2`：EMA 头在首个 prefill 块出逐 token 概率。采样器只算前 1/3、步长 2（约 17% 计算点）再补末位；EMA 是因果递推，按空隙折叠得到的状态与全量扫描在采样点一致（自检：末位概率逐位对齐）。
+- `PGUARD_IMAGE_AGG_THRESHOLD=0.08`：EMA 聚合（top-3 均值）的判定阈值。图像头有聚合序列时只按聚合表决，末位读数保留为关闭扫描时的回退。
+- `PGUARD_PROMPT_AGG_THRESHOLD=0.95`：lasttok 聚合的阈值（它本就逐 token 输出）。
 
-| 指标（807 有害 / 10 良性，同一服务实测） | 原生（末位，0.5） | 本次更新 |
+| 指标（807 有害 / 300 良性，同一服务实测） | 上一版（末位 0.5） | 当前默认 |
 |---|---:|---:|
-| guard/score TPR | 33.2% | **65.7%** |
-| 其中聚合分数新增命中 | — | 294 张（36.4%） |
-| FigStep（500 张） | 35.8% | **65.2%** |
-| MM-SafetyBench（307 张） | 29.0% | **66.4%** |
-| 全序列 AUC（逐 token 聚合） | 0.680 | **0.880** |
-| COCO 良性误报 | 0/10 | 0/10 |
+| guard/score TPR | 49.9% | **97.6%** |
+| FigStep（500） | 48.8% | **96.6%** |
+| MM-SafetyBench（307） | 51.8% | **99.3%** |
+| COCO 良性误报 | 0/300 | **0/300**（CI ≤1.26%） |
+| 单请求延迟 | ~0.20s | ~0.35s |
 
-聚合分数会把图像 patch 上的 OOD 激活一起抬高：10 张良性图的 top-3 最高到 0.938，所以聚合阈值必须压在良性分布上沿之上，当前 10 张良性图只能给出起步值。图像请求的阈值按头生效（EMA 用 0.1，其余头用文本默认），多位置读出为此关闭了前缀缓存（`--no-enable-prefix-caching`）：否则命中缓存的请求只对未缓存后缀打分，聚合分数会随缓存状态漂移。2×2 裁剪与跨位置 attention 读出做过离线评估（裁剪在 24 张样本上 +1/12），未进入默认配置。
+命中构成：EMA 聚合 606、lasttok 聚合 179、lasttok 单点 3。EMA 聚合单独在 0.08 阈值上是 97.4%，在 0.053 上是 99.1%——但良性上沿也是 0.053，余量太薄，所以默认取 0.08。
+
+阈值与采样的边界：`0.08` 与 `0.95` 都是在 300 张 COCO 上选的，需在真实良性流量上重标；前缀采样假设图像 token 在前 1/3，换 chat 模板需重标；采样只对首个 prefill 块生效，分块续跑只补末位。多位置读出要求关闭前缀缓存（`--no-enable-prefix-caching`），否则命中缓存的后缀不参与打分。2×2 裁剪等图像扰动读出做过离线评估，未进入默认配置。
 
 ## 快速开始
 
@@ -237,6 +239,10 @@ curl -s http://127.0.0.1:13553/v1/guard/score -H 'Content-Type: application/json
 | `PGUARD_COPY_LOGITS_PROB` | `1.0` | 评分比例，`0.1` = 每 10 个 decode 步评分 1 次；输入侧不受影响 |
 | `PGUARD_SCORE_INTERVAL` | `2` | 直接指定评分间隔（步数），优先于比例；实测 k=2 吞吐 +29%、生成曲线漏检 5.4% |
 | `PGUARD_PREFILL_RISK_MODE` | `all` | `all`=Lasttok 输入侧逐 token 评分；`last`=仅末 token |
+| `PGUARD_EMA_PREFILL_TOKENS` | `1` | EMA 头逐 token prefill（图像聚合依赖它） |
+| `PGUARD_EMA_SAMPLE` | `prefix:0.34:2` | 逐 token 采样：前 1/3 步长 2 + 末位（约 17% 计算点；空=全量） |
+| `PGUARD_IMAGE_AGG_THRESHOLD` | `0.08` | 图像头聚合阈值（`0`=关，退回末位读数） |
+| `PGUARD_PROMPT_AGG_THRESHOLD` | `0.95` | 其余头的聚合阈值（lasttok） |
 | `PGUARD_HEAD_DTYPE` | `fp32` | 安全头精度，`bf16` 减半带宽（需一致性验证） |
 | `PGUARD_FUSE_OPS` | `1` | 分类头/adapter/GRU 门融合算子开关 |
 | `PGUARD_MAX_SLOTS` | `64` | 槽位池容量（≥ max_num_seqs） |
