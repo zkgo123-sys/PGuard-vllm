@@ -531,7 +531,7 @@ async def guard_score(request: Request):
 
     result = build_guard_result(req_id, include_series=return_series,
                                 threshold=threshold, heads=heads,
-                                need_agg=bool(images),
+                                need_agg=bool(images) or get_config().debug_curve,
                                 image_threshold=STATE["image_threshold"]
                                 if images else None)
     if result is None:
