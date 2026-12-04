@@ -6,7 +6,7 @@
 >
 > 1. **修复并发批量错位**：vLLM V2 runner 在 `prepare_inputs` 里按「decode 优先、调度 token 数升序」重排请求，引擎侧原先按 `num_scheduled_tokens` 的 dict 顺序切片；一步里混有分块续跑时，后面每个请求都读到邻居的隐状态。修复后同一请求 32 并发打分的聚合分从 0.19~0.98 的抖动收敛到 ≤0.011（`vllm_compat.batch_req_ids`）。
 > 2. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`，`PGUARD_IMAGE_HEADS=ema,lasttok`）：0.1 是在 300 张 COCO 良性图上标定的起点，不是官方发布值（上游 README 把阈值选择留给应用）；它只适用于在图像上校准过的 EMA 头，GRU 的图像良性基线在 0.2~0.4，只产生误报，不再参与图像表决。
-> 3. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：引擎本就逐 token 打分（`PGUARD_PREFILL_RISK_MODE=all`），服务端把每个 token 的最高非 normal 概率取 top-3 均值，与末位判定取或。
+> 3. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：lasttok 头本就逐 token 输出（`PGUARD_PREFILL_RISK_MODE=all`），服务端取每个 token 最高非 normal 概率的 top-3 均值，与末位判定取或。EMA/GRU 的 prefill 目前只折叠出末位一个状态、不参与聚合；上游 seq/cfc 变体有 `prefill_risk_mode=all` 逐 token 取 max，本适配尚未移植。
 >
 > 807 张有害图，单点读数 49.9%、当前默认配置 84.4%（FigStep 48.8%→77.8%，MM-SafetyBench 51.8%→95.1%）；300 张 COCO val2017 良性图 0 误报（95% CI 上限 1.26%），AUC 0.777→0.936。同配置连续两次全量复测为 84.4% / 84.1%，FPR 均为 0/300。文本侧不变（炸弹 0.929 命中、正常诗 0.000，12 条文本抽检 11 对）。
 >
