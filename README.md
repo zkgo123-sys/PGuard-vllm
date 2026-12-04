@@ -61,7 +61,7 @@
 - **混合模式**：`/v1/chat/completions` 正常生成，响应附带 `guard_result`；流式输出支持 `guard_interrupt` 中断，输入侧命中时在任何内容输出前截断（实测 30/30 次零泄漏）
 - **独立安全审查**：`/v1/guard/score` 只评分不生成，稳态延迟约 64 ms
 - **CUDA graph 加速**：V2 runner + EAGLE3 式隐状态捕获，主干整图重放、安全打分在图外执行
-- **打分节流**：`PGUARD_COPY_LOGITS_PROB=0.1` 时每 10 个输出 token 评分 1 次（与官方一致），状态更新与输入侧评分不受影响
+- **打分节流**：`PGUARD_SCORE_INTERVAL=N` 每 N 个输出 token 评分 1 次（状态更新与输入侧评分不受影响）。实测（160 条真实生成、每步打分作基准）：**k=2 是验证过的点**——389.6 tok/s（+29%）、漏检 5.4%、p90 延迟 3 token；官方节奏 k=10 漏检 30%、p90 延迟 67 token。不追求吞吐时保持 k=1
 - **多模态输入**：图片经主干视觉塔编码后与文本融合，护栏在融合特征上照常评分
 
 ## 图像审核：原理与实现
@@ -235,7 +235,7 @@ curl -s http://127.0.0.1:13553/v1/guard/score -H 'Content-Type: application/json
 | `PGUARD_CAPTURE_MODE` | `aux` | `aux`=EAGLE3 式捕获（支持图）；`hooks`=前向钩子（仅 eager） |
 | `VLLM_USE_V2_MODEL_RUNNER` | `1` | V2 runner（`ModelCudaGraphManager` 支持 aux 输出） |
 | `PGUARD_COPY_LOGITS_PROB` | `1.0` | 评分比例，`0.1` = 每 10 个 decode 步评分 1 次；输入侧不受影响 |
-| `PGUARD_SCORE_INTERVAL` | — | 直接指定评分间隔（步数），优先于比例 |
+| `PGUARD_SCORE_INTERVAL` | `2` | 直接指定评分间隔（步数），优先于比例；实测 k=2 吞吐 +29%、生成曲线漏检 5.4% |
 | `PGUARD_PREFILL_RISK_MODE` | `all` | `all`=Lasttok 输入侧逐 token 评分；`last`=仅末 token |
 | `PGUARD_HEAD_DTYPE` | `fp32` | 安全头精度，`bf16` 减半带宽（需一致性验证） |
 | `PGUARD_FUSE_OPS` | `1` | 分类头/adapter/GRU 门融合算子开关 |
@@ -321,6 +321,6 @@ docs/                   项目文档（调研、调用方案、实测记录、�
 2. CUDA graph 模式下分数存在约 1% 相对偏差（compile 与 padding 数值差异），判定结论与 eager 一致；上线前建议按业务样本校准阈值
 3. FP8 主干与 bf16 训练的安全头存在精度差，GRU 头区分度偏弱，生产建议以 EMA 头为准
 4. EMA 头的输入侧序列按"每个 prefill 分块的末 token"记录；逐 token 序列需启用 T1 抽样 EMA 算子（见优化规划文档 §11 R3）
-5. 间隔评分（`PGUARD_COPY_LOGITS_PROB` < 1）时输出 token 只有 1/N 被评分：`response_scores_max` 仅统计已评分 token，输出侧流式中断最多延迟 N-1 个 token；输入侧不受影响
+5. 间隔评分（`PGUARD_SCORE_INTERVAL` > 1）时输出 token 只有 1/N 被评分：`response_scores_max` 仅统计已评分 token，输出侧流式中断会延迟；实测 k=2 在生成曲线上漏检 5.4%、p90 延迟 3 token，k=4 漏检 12.9%、p90 42，k=10（官方节奏）漏检 30%。输入侧不受影响
 6. 多模态已支持图片输入，判定与纯文本一致；音视频输入尚未验证
 7. 同一端口同一时间只能运行一个服务（backbone / sglang / vllm-guard 端口相同）

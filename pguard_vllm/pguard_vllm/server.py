@@ -336,8 +336,9 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
     threshold = threshold if threshold is not None else STATE["threshold"]
     heads = heads or store.heads
     agg_by_head = {}
+    debug_curve = get_config().debug_curve
     for head in heads:
-        agg = store.pop(head, req_id, include_series=need_agg)
+        agg = store.pop(head, req_id, include_series=need_agg or debug_curve)
         if agg is not None:
             head_thr = _head_threshold(head, threshold, image_threshold)
             agg["head"] = head
@@ -357,6 +358,9 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
                 if get_config().debug_curve:
                     agg["prompt_curve"] = store.prompt_curve(
                         head, agg.get("prompt_series"))
+            if debug_curve:
+                agg["response_curve"] = store.prompt_curve(
+                    head, agg.get("response_series"))
             agg_by_head[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not agg_by_head:
