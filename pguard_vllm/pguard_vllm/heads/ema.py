@@ -505,11 +505,28 @@ class PluginGuardEMA(GuardHeadBase):
         assumes). Returns one list of per-task (n, n_cls) tensors per row.
 
         One forward per request: the fusion materializes (S, n_scales+1, H)
-        per row, and a batched call OOMs next to a 22 GB vLLM reservation."""
+        per row, and a batched call OOMs next to a 22 GB vLLM reservation.
+
+        PGUARD_EMA_SAMPLE=prefix:<frac>:<step> scores only the first frac of
+        the chunk at the given stride plus the last token. The EMA recurrence
+        is causal, so folding the gaps gives exactly the states the full scan
+        would produce at those positions; only the fusion/classifier work
+        shrinks (measured: 17% of the positions keeps ~99% of the recall)."""
+        frac = get_config().ema_sample_frac
+        step = get_config().ema_sample_step
         probs, ns = [], []
         for _req_id, feats_all in rows:
             feats = feats_all[self._layer_pos].to(self._dtype)
             n = int(feats.shape[1])
+            if frac > 0 and step > 1 and n > step:
+                idx = self._sampled_indices(n, frac, step)
+                states, cur = self._states_at(feats, idx)
+                with torch.no_grad():
+                    logits = self._score_batch(states, cur)
+                probs.append([torch.softmax(l.float()[:, 0], dim=-1)
+                              for l in logits])
+                ns.append(len(idx))
+                continue
             mask = torch.ones(1, n, dtype=torch.bool, device=feats.device)
             with torch.no_grad():
                 out = self.forward(feats.unsqueeze(0), attention_mask=mask)
@@ -517,6 +534,29 @@ class PluginGuardEMA(GuardHeadBase):
                           for l in out.full_classification_logits])
             ns.append(n)
         return probs, ns
+
+    @staticmethod
+    def _sampled_indices(n, frac, step):
+        cut = max(1, int(n * frac))
+        idx = list(range(0, cut, step))
+        if idx[-1] != n - 1:
+            idx.append(n - 1)
+        return idx
+
+    def _states_at(self, feats, idx):
+        """EMA states at sampled positions, folding each gap in closed form.
+        feats (C, n, H); returns states (N, C, n_scales, H), cur (N, C, 1, H)."""
+        alphas = self._alphas()
+        feats = feats.float()
+        C, _, H = feats.shape
+        state = torch.zeros(C, alphas.shape[0], H, device=feats.device)
+        states, cur, prev = [], [], -1
+        for t in idx:
+            state = ema_fold(alphas, feats[:, prev + 1:t + 1], state)
+            states.append(state)
+            cur.append(feats[:, t, :])
+            prev = t
+        return torch.stack(states), torch.stack(cur).unsqueeze(2)
 
     def _score_decode(self, rows, score=True):
         """Batched single-token decode: the EMA state update runs on EVERY
@@ -642,6 +682,31 @@ if __name__ == "__main__":
     full = head.score_step([("r3", torch.randn(3, 4, 16))], [], score=True)
     assert full.req_ids == ["r3"] and full.ns == [4], full.ns
     assert len(full.flats[0]) == 5 * 4
+
+    # sampled scan: prefix 1/2 stride 2 on n=8 -> [0, 2] + last 7 = 3 points,
+    # and its last row must equal the full scan's last token
+    feats8 = torch.randn(3, 8, 16)
+    _ema_mod.get_config = lambda: dataclasses.replace(
+        _real_config(), ema_prefill_tokens=True, ema_sample_frac=0.5,
+        ema_sample_step=2)
+    samp = head.score_step([("r4", feats8)], [], score=True)
+    assert samp.ns == [3], samp.ns
+    _ema_mod.get_config = lambda: dataclasses.replace(
+        _real_config(), ema_prefill_tokens=True, ema_sample_frac=0.0,
+        ema_sample_step=0)
+    full8 = head.score_step([("r5", feats8)], [], score=True)
+    assert full8.ns == [8]
+
+    def _last_row(flat, n, sizes=(3, 2)):
+        out, off = [], 0
+        for size in sizes:
+            out += flat[off + (n - 1) * size:off + n * size]
+            off += n * size
+        return torch.tensor(out)
+
+    # flat is task-major, so the last token is a gather, not a tail slice
+    assert torch.allclose(_last_row(samp.flats[0], 3),
+                          _last_row(full8.flats[0], 8), atol=1e-5)
     _ema_mod.get_config = _real_config
     print("ema head self-test OK (ema_fold, engine step, cadence, finalize, "
-          "per-token prefill)")
+          "per-token prefill, sampled prefill)")

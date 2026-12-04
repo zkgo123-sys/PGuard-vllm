@@ -136,6 +136,8 @@ services:
       - PGUARD_EMA_PREFILL_TOKENS=${PGUARD_EMA_PREFILL_TOKENS:-0}
       # 诊断：响应携带逐 token 风险曲线（用于离线模拟采样率）
       - PGUARD_DEBUG_CURVE=${PGUARD_DEBUG_CURVE:-0}
+      # EMA 逐 token 前向的采样方式：prefix:<占比>:<步长>（空=全量）
+      - PGUARD_EMA_SAMPLE=${PGUARD_EMA_SAMPLE:-}
       - PGUARD_SCORE_INTERVAL=${PGUARD_SCORE_INTERVAL:-}
       # 引擎侧分数/live 文件句柄上限（超过按 LRU 关闭，防 EMFILE）
       - PGUARD_FD_CAP=${PGUARD_FD_CAP:-256}
