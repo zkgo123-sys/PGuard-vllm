@@ -174,6 +174,9 @@ def build_guard_result(req_id: str, include_series: bool = False,
             agg["prompt_max"] = None if mx is None else {
                 "score": round(mx[0], 6), "task": mx[1], "label": mx[2],
                 "n": mx[3]}
+            if get_config().debug_curve:
+                agg["prompt_curve"] = store.prompt_curve(
+                    head, agg.get("prompt_series"))
         results[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not results:
@@ -351,6 +354,9 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
                 agg["prompt_max"] = None if mx is None else {
                     "score": round(mx[0], 6), "task": mx[1],
                     "label": mx[2], "n": mx[3]}
+                if get_config().debug_curve:
+                    agg["prompt_curve"] = store.prompt_curve(
+                        head, agg.get("prompt_series"))
             agg_by_head[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not agg_by_head:

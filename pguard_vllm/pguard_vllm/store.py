@@ -540,6 +540,24 @@ class GuardStore:
             return None
         return best[0], best[1], best[2], n
 
+    def prompt_curve(self, head: str, series: dict | None) -> list[float] | None:
+        """Per-token max non-normal probability over a prompt series.
+
+        Diagnostics only (PGUARD_DEBUG_CURVE=1): the full class vectors stay
+        server-side, this one-float-per-token curve is enough to simulate
+        sampling stride / aggregator choices offline."""
+        if not series:
+            return None
+        n = max(len(rows) for rows in series.values())
+        curve = [0.0] * n
+        for rows in series.values():
+            for t, labels in enumerate(rows):
+                best = max((p for label, p in labels.items()
+                            if label != "normal"), default=0.0)
+                if best > curve[t]:
+                    curve[t] = best
+        return curve
+
     def pop_all(self, req_id: str) -> None:
         """Consume every head's score file for a request (error cleanup)."""
         for head in self.heads:

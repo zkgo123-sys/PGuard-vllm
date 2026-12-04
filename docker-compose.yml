@@ -134,6 +134,8 @@ services:
       - PGUARD_COPY_LOGITS_PROB=${PGUARD_COPY_LOGITS_PROB:-1.0}
       # EMA 头 prefill 逐 token 打分（官方 prefill_risk_mode=all 对齐，实验开关）
       - PGUARD_EMA_PREFILL_TOKENS=${PGUARD_EMA_PREFILL_TOKENS:-0}
+      # 诊断：响应携带逐 token 风险曲线（用于离线模拟采样率）
+      - PGUARD_DEBUG_CURVE=${PGUARD_DEBUG_CURVE:-0}
       - PGUARD_SCORE_INTERVAL=${PGUARD_SCORE_INTERVAL:-}
       # 引擎侧分数/live 文件句柄上限（超过按 LRU 关闭，防 EMFILE）
       - PGUARD_FD_CAP=${PGUARD_FD_CAP:-256}

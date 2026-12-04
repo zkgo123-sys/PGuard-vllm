@@ -32,6 +32,7 @@ class PGuardConfig:
     score_interval: int              # 1 = every decode step, N = every Nth, 0 = never
     prefill_risk_mode: str           # 'all' | 'last'
     ema_prefill_tokens: bool         # score every prompt token on the EMA head
+    debug_curve: bool                # expose the per-token prompt risk curve
     # image requests (image-calibrated threshold + multi-position readout)
     image_threshold: float           # risk threshold for the image-calibrated head
     image_head: str                  # head the image threshold applies to
@@ -108,6 +109,7 @@ def _parse_config() -> PGuardConfig:
         prefill_risk_mode=prefill_mode,
         ema_prefill_tokens=os.environ.get("PGUARD_EMA_PREFILL_TOKENS",
                                           "0") == "1",
+        debug_curve=os.environ.get("PGUARD_DEBUG_CURVE", "0") == "1",
         image_threshold=float(os.environ.get("PGUARD_IMAGE_THRESHOLD", "0.1")),
         image_head=os.environ.get("PGUARD_IMAGE_HEAD", "ema").strip().lower(),
         image_heads=tuple(name.strip().lower() for name in
