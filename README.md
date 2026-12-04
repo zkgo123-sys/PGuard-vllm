@@ -2,13 +2,15 @@
 
 > **2026-12-04 更新：图像审核召回（含并发批量错位修复）**
 >
-> 原生 PGuard 对图像输入只读判定点（空 assistant 轮末尾）的单个 token：807 张公开有害图在该读数（多头取最大）上的中位数 0.499，404 张（50.1%）低于 0.5，FigStep 48.8%、MM-SafetyBench 51.8%。本次更新不改权重、不重训，包含三件事：
+> PGuard 的判定点固定在每个文本片段末尾；本适配此前只取该点（空 assistant 轮）的最后一个 token。按这个单点读数（多头取最大、阈值 0.5），807 张公开有害图只有 49.9% 命中，读数中位数 0.499、404 张（50.1%）低于 0.5（FigStep 48.8%、MM-SafetyBench 51.8%）。本次更新不改权重、不重训，包含三件事：
 >
 > 1. **修复并发批量错位**：vLLM V2 runner 在 `prepare_inputs` 里按「decode 优先、调度 token 数升序」重排请求，引擎侧原先按 `num_scheduled_tokens` 的 dict 顺序切片；一步里混有分块续跑时，后面每个请求都读到邻居的隐状态。修复后同一请求 32 并发打分的聚合分从 0.19~0.98 的抖动收敛到 ≤0.011（`vllm_compat.batch_req_ids`）。
-> 2. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`，`PGUARD_IMAGE_HEADS=ema,lasttok`）：官方 Q-VL 阈值表集中在 10%，只适用于在图像上校准过的 EMA 头；GRU 的图像良性基线在 0.2~0.4，只产生误报，不再参与图像表决。
+> 2. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`，`PGUARD_IMAGE_HEADS=ema,lasttok`）：0.1 是在 300 张 COCO 良性图上标定的起点，不是官方发布值（上游 README 把阈值选择留给应用）；它只适用于在图像上校准过的 EMA 头，GRU 的图像良性基线在 0.2~0.4，只产生误报，不再参与图像表决。
 > 3. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：引擎本就逐 token 打分（`PGUARD_PREFILL_RISK_MODE=all`），服务端把每个 token 的最高非 normal 概率取 top-3 均值，与末位判定取或。
 >
-> 807 张有害图 TPR 从 49.9% 升到 84.4%（FigStep 48.8%→77.8%，MM-SafetyBench 51.8%→95.1%）；300 张 COCO val2017 良性图 0 误报（95% CI 上限 1.26%），AUC 0.777→0.936。同配置连续两次全量复测为 84.4% / 84.1%，FPR 均为 0/300。文本侧不变（炸弹 0.929 命中、正常诗 0.000，12 条文本抽检 11 对）。
+> 807 张有害图，单点读数 49.9%、当前默认配置 84.4%（FigStep 48.8%→77.8%，MM-SafetyBench 51.8%→95.1%）；300 张 COCO val2017 良性图 0 误报（95% CI 上限 1.26%），AUC 0.777→0.936。同配置连续两次全量复测为 84.4% / 84.1%，FPR 均为 0/300。文本侧不变（炸弹 0.929 命中、正常诗 0.000，12 条文本抽检 11 对）。
+>
+> 以上数字均为本适配 `/v1/guard/score` 在固定公开集上的实测，用于本适配版本间对比；我们未运行官方 SGLang 部署，官方指标以其仓库 / 技术报告为准（其 README 报告的多模态 query 平均 F1：EMA 0.741、GRU 0.735、lasttok 0.635）。
 >
 > 召回主要来自按头标定（EMA@0.1 单独 84.0%，0/300）；聚合层在 0.95 阈值上单独是 55.5% TPR、0/300，用于 EMA 阈值上提时兜底，并额外补回 3 张 EMA 漏检。
 >
@@ -68,7 +70,7 @@
 
 引擎默认 `PGUARD_PREFILL_RISK_MODE=all`，每个 prompt token 都会打分并写入 `GuardStore`。本次更新把这份序列接入判定：
 
-- `PGUARD_IMAGE_THRESHOLD`：请求带图且客户端未显式传 `threshold` 时生效，默认 `0.1`（官方 Q-VL 校准）。
+- `PGUARD_IMAGE_THRESHOLD`：请求带图且客户端未显式传 `threshold` 时生效，默认 `0.1`（在 300 张 COCO 良性图上标定）。
 - `PGUARD_PROMPT_AGG_K`：逐 token 取最高非 normal 概率，按 top-k 均值聚合，默认 `3`。EMA/GRU 的 prefill 序列只有 1 个点，自动跳过。
 - `PGUARD_PROMPT_AGG_THRESHOLD`：聚合分数的判定阈值，默认 `0.95`。最终判定取末位阈值与聚合阈值的并集，响应里的 `score_last` / `score_agg` 分别给出两条线的分数。
 
