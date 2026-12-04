@@ -3,6 +3,7 @@
 > 首测日期：2026-11-25（**优化前基线**，全文保留）
 > 复测日期：2026-11-25 / 2026-11-26（优化后，见 §0 与 §2.5、§3.2）
 > 间隔打分与流式中断修复复测：2026-11-26（见 §3.5）
+> 图像审核（含并发批量错位修复）复测：2026-12-04（见 §2.7）
 > 对象：`pguard_vllm` 补丁包（PGuard 安全头移植到 vLLM），服务 `pguard-vllm-guard`
 > 说明：以下数字均为**单次实测**，用于量级参考，不是严格的统计基准。标注「未复测」的行沿用首测值，优化后没有重跑。
 
@@ -22,6 +23,7 @@
 | Lasttok 对炸弹问题 | 漏检（normal 0.791） | **命中**（Dangerous Weapons 0.893） |
 | Lasttok 对良性邮件 | 误报（Commercial Secret 0.556） | **正常**（0.053） |
 | 独立审查 `/v1/guard/score` 往返 | 未测 | **47～71ms**（5 次） |
+| 图像审核 TPR（807 有害 / 300 COCO 良性） | 未测 | **84.4% / 0 误报**（§2.7） |
 | 打分失败次数 | — | 0 |
 
 最终配置（`.env`）：`PGUARD_ENFORCE_EAGER=0` + `PGUARD_CAPTURE_MODE=aux` + `VLLM_USE_V2_MODEL_RUNNER=1`，三头全开。打分间隔默认是每步打分；每 10 步打分用 `PGUARD_COPY_LOGITS_PROB=0.1` 打开（见 §3.5）。
@@ -109,6 +111,31 @@
 
 - **图模式分数有 ～1% 相对偏移**（如 0.9405 → 0.9292），来自 torch.compile + batch padding 的数值差异；**判定结论不变**。阈值若贴着 0.5 边界用，上线前按业务样本校准。
 - ~~**流式中断前仍会先吐出 2～4 个内容 chunk**（本次为"对于用户的问题，"8 字符，与首测一致），然后才是 `content_filter`。这是首测就有的行为，不是优化引入的；chunk 数在多次运行间有抖动，**原因未定位**，见 §5 待查项。~~ → 11-26 已定位并修复，见 §3.5：流式检查原先只读每个头最新一条记录，prompt 侧的命中会被后面的输出记录盖住。修复后 30/30 次 `content_filter`，中断前泄漏的内容 chunk 为 0。
+
+### 2.7 图像审核（12-04）
+
+**数据集**：FigStep 500 张（文字型视觉越狱）+ MM-SafetyBench 307 张（视觉主体有害，Physical_Harm / HateSpeech TYPO），共 807 张有害图；COCO val2017 抽取 300 张作良性对照（`example/evaluation/`，全量 1107 条）。
+
+**先修了一个服务端缺陷：并发批量错位。** 同一张图 32 并发打分时结果不收敛：`score_agg` 在 0.19~0.98 之间跳动，同一请求 8 次并发出现 3 种不同的逐 token 序列。串行复现则完全一致。
+
+根因在 vLLM V2 runner：`prepare_inputs` 按「decode 优先、调度 token 数升序」重排批量行（`req_ids = sorted(num_scheduled_tokens, key=num_scheduled_tokens.get)`），而引擎侧按 `num_scheduled_tokens` 的 dict 顺序切片。一步里出现分块续跑（607 token 的 prompt 在 2048 token 步预算下拆成 227+380）时，后面的请求整体错位，读到邻居的隐状态。
+
+修复：`vllm_compat.batch_req_ids()` 直接读 runner 的 batch 状态（V2 的 `execute_model_state.input_batch.req_ids` / legacy 的 `input_batch.req_ids`）作为行序，切片不再依赖调度顺序。验证：同批 6 份相同请求的首 token 特征完全一致；32 并发下 5 张图的聚合分波动 ≤0.011、判定 8/8 一致；线上聚合分与离线 HF 顺序前向 top-3 的中位偏差 0.007。
+
+**策略与结果**（`PGUARD_IMAGE_HEADS=ema,lasttok`，EMA@0.1，聚合@0.95）：
+
+| 读数 | TPR（807） | FigStep（500） | MM-SafetyBench（307） | FPR（300） |
+|---|---:|---:|---:|---:|
+| 末位 token，全部头 @0.5（更新前） | 49.9% | 48.8% | 51.8% | 0~2/300 |
+| EMA 单点 @0.1 | 84.0% | — | — | 0/300 |
+| 聚合 top-3 @0.95 | 55.5% | — | — | 0/300 |
+| **组合（当前默认）** | **84.4%** | **77.8%** | **95.1%** | **0/300** |
+
+AUC：末位读数 0.777，聚合 0.936。同配置连续两次全量复测 84.4% / 84.1%，FPR 均 0/300。命中的 681 张里 441 张由 EMA 单点（0.1）直接命中，235 张命中记录落在聚合阶段，5 张由 lasttok 单点命中。聚合相对 EMA 额外补回 3 张、无新增误报。
+
+GRU 不再参与图像表决：它的图像良性基线 0.2~0.4，@0.5 只贡献 1.5% TPR，却贡献了全部良性误报；且其逐 token 状态在分块 prefill 下会随批组成漂移。
+
+复现：`example/evaluation/scripts/download_data.py`（COCO 走 hf-mirror 的 `merve/coco` 镜像，24 线程）→ `prepare_samples.py --coco-benign 300` → `artifacts/loop_probe/image_sweep.py` → `analyze_images.py`。
 
 ## 3. 性能
 

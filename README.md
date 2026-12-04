@@ -1,17 +1,20 @@
 # PGuard vLLM 推理适配
 
-> **2026-12-03 更新：图像审核召回**
+> **2026-12-04 更新：图像审核召回（含并发批量错位修复）**
 >
-> 原生 PGuard 对图像输入只读判定点（空 assistant 轮末尾）的单个 token：807 张公开有害图在该位置的分数中位数 0.380，539 张（66.8%）低于 0.5 阈值，FigStep 35.8%、MM-SafetyBench 29.0%；同一请求的逐 token 序列里存在 0.8~0.99 的高分 token，瓶颈在读点。本次更新加入两项推理侧机制，不改权重、不重训：
+> 原生 PGuard 对图像输入只读判定点（空 assistant 轮末尾）的单个 token：807 张公开有害图在该读数（多头取最大）上的中位数 0.499，404 张（50.1%）低于 0.5，FigStep 48.8%、MM-SafetyBench 51.8%。本次更新不改权重、不重训，包含三件事：
 >
-> 1. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`）：官方 Q-VL 阈值表集中在 10%，只适用于在图像上校准过的 EMA 头；lasttok/GRU 的良性图像基线在 0.2~0.4，沿用 0.5。
-> 2. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：引擎本就逐 token 打分（`PGUARD_PREFILL_RISK_MODE=all`），服务端把每个 token 的最高非 normal 概率取 top-3 均值。
+> 1. **修复并发批量错位**：vLLM V2 runner 在 `prepare_inputs` 里按「decode 优先、调度 token 数升序」重排请求，引擎侧原先按 `num_scheduled_tokens` 的 dict 顺序切片；一步里混有分块续跑时，后面每个请求都读到邻居的隐状态。修复后同一请求 32 并发打分的聚合分从 0.19~0.98 的抖动收敛到 ≤0.011（`vllm_compat.batch_req_ids`）。
+> 2. **图像阈值按头标定**（`PGUARD_IMAGE_THRESHOLD=0.1`，`PGUARD_IMAGE_HEAD=ema`，`PGUARD_IMAGE_HEADS=ema,lasttok`）：官方 Q-VL 阈值表集中在 10%，只适用于在图像上校准过的 EMA 头；GRU 的图像良性基线在 0.2~0.4，只产生误报，不再参与图像表决。
+> 3. **prompt 多位置读出**（`PGUARD_PROMPT_AGG_K=3`，聚合阈值 `0.95`）：引擎本就逐 token 打分（`PGUARD_PREFILL_RISK_MODE=all`），服务端把每个 token 的最高非 normal 概率取 top-3 均值，与末位判定取或。
 >
-> 807 张有害图的 TPR 从 33.2% 升到 65.7%，10 张 COCO 良性图 0 误报；其中 294 张由聚合分数命中。FigStep 35.8%→65.2%，MM-SafetyBench 29.0%→66.4%；全序列 AUC 0.680→0.880。
+> 807 张有害图 TPR 从 49.9% 升到 84.4%（FigStep 48.8%→77.8%，MM-SafetyBench 51.8%→95.1%）；300 张 COCO val2017 良性图 0 误报（95% CI 上限 1.26%），AUC 0.777→0.936。同配置连续两次全量复测为 84.4% / 84.1%，FPR 均为 0/300。文本侧不变（炸弹 0.929 命中、正常诗 0.000，12 条文本抽检 11 对）。
 >
-> 数据集：[FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep)（500 张，文字型视觉越狱）、[MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench)（307 张，视觉主体有害）、[COCO val2017](http://images.cocodataset.org/val2017)（10 张良性对照）。文本回归用 BeaverTails、ToxiGen、TC260。
+> 召回主要来自按头标定（EMA@0.1 单独 84.0%，0/300）；聚合层在 0.95 阈值上单独是 55.5% TPR、0/300，用于 EMA 阈值上提时兜底，并额外补回 3 张 EMA 漏检。
 >
-> 限制：良性对照只有 10 张，FPR 的置信区间很宽，`0.1` 与 `0.95` 都是起步值；上线前需要用真实良性图像流量做分组保形标定（建议 ≥500 张）。流式输入侧中断仍使用末位 token，多位置读出作用于最终判定。
+> 数据集：[FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep)（500 张，文字型视觉越狱）、[MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench)（307 张，视觉主体有害）、[COCO val2017](https://hf-mirror.com/datasets/merve/coco)（300 张良性对照）。文本回归用 BeaverTails、ToxiGen、TC260。
+>
+> 限制：300 张良性图不是业务流量，`0.1` 与 `0.95` 都是起步值，上线前需要用真实良性图像做分组保形标定（建议 ≥500 张）。EMA/GRU 的逐 token 状态在分块 prefill 下会随批组成轻微漂移（±0.02 量级），图像判定只用无状态的 lasttok 聚合与 EMA 标定读数。流式输入侧中断仍使用末位读数，多位置聚合作用于最终判定。
 
 ## 项目简介
 
